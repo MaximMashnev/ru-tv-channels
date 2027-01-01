@@ -30,25 +30,31 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Checks KitKat-compatible jsDelivr OTA mirrors (with GitHub Releases API fallback)
+ * Checks instant/low-latency jsDelivr immutable OTA tags (and GitHub Releases API on Android 5+)
  * for newer APKs and launches the system package installer cleanly on Android 4.4–15.
  */
 public final class AppUpdater {
 
-    private static final String[] CHECK_URLS = {
-            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/latest.json",
-            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/latest.json",
-            "https://api.github.com/repos/MaximMashnev/ru-tv-channels/releases/latest"
-    };
-    private static final String OTA_APK_GCORE =
-            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk";
-    private static final String OTA_APK_CDN =
-            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk";
+    private static final String GITHUB_API_LATEST =
+            "https://api.github.com/repos/MaximMashnev/ru-tv-channels/releases/latest";
+    private static final String JSD_INDEX_HTTP =
+            "http://data.jsdelivr.com/v1/packages/gh/MaximMashnev/ru-tv-channels";
+    private static final String JSD_INDEX_HTTPS =
+            "https://data.jsdelivr.com/v1/packages/gh/MaximMashnev/ru-tv-channels";
+    private static final String JSD_GCORE_PREFIX =
+            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@";
+    private static final String JSD_CDN_PREFIX =
+            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@";
+    private static final String OTA_JSON_GCORE = JSD_GCORE_PREFIX + "ota/latest.json";
+    private static final String OTA_JSON_CDN = JSD_CDN_PREFIX + "ota/latest.json";
+    private static final String OTA_APK_GCORE = JSD_GCORE_PREFIX + "ota/ru-tv-channels.apk";
+    private static final String OTA_APK_CDN = JSD_CDN_PREFIX + "ota/ru-tv-channels.apk";
 
     private static final String MIME_APK = "application/vnd.android.package-archive";
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_JSON_BYTES = 512 * 1024;
     private static final int MAX_APK_BYTES = 25 * 1024 * 1024;
+    private static final int MAX_VERSION_CODE_PROBE = 15;
     private static final String BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
@@ -57,7 +63,7 @@ public final class AppUpdater {
     private static final AtomicBoolean downloading = new AtomicBoolean(false);
     private static volatile boolean checkedThisSession;
 
-    /** Checks OTA mirrors / GitHub latest release. Auto checks run once per cold launch. */
+    /** Checks OTA immutable tags / GitHub latest release. Auto checks run once per cold launch. */
     public static void checkAsync(final Activity activity, final boolean manual) {
         if (activity == null) return;
         if (!manual && checkedThisSession) return;
@@ -67,111 +73,204 @@ public final class AppUpdater {
         final Context appCtx = activity.getApplicationContext();
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final String localVersion = readLocalVersion(appCtx);
+        final int localVersionCode = readLocalVersionCode(appCtx);
 
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 String[] lastErr = new String[]{null};
+                int[] httpStatus = new int[]{0};
                 try {
                     TlsSetup.install(appCtx);
+                    boolean reachedServer = false;
                     String foundTag = null;
                     String foundBody = "";
                     List<String> candidateUrls = new ArrayList<>();
 
-                    for (String checkUrl : CHECK_URLS) {
-                        String accept = checkUrl.contains("api.github.com")
-                                ? "application/vnd.github+json" : null;
-                        String json = fetchText(checkUrl, accept, lastErr);
-                        if (json == null) continue;
-                        try {
-                            JSONObject obj = new JSONObject(json);
-                            if (obj.has("tag")) {
-                                // jsDelivr ota/latest.json format
-                                String tag = obj.optString("tag", "").trim();
-                                String notes = obj.optString("notes", "").trim();
-                                String url = obj.optString("url", "").trim();
-                                if (tag.length() > 0) {
-                                    foundTag = tag;
-                                    foundBody = notes;
-                                    candidateUrls.add(OTA_APK_GCORE);
-                                    candidateUrls.add(OTA_APK_CDN);
-                                    if (url.length() > 0 && !candidateUrls.contains(url)) {
-                                        candidateUrls.add(url);
+                    // Path 1: GitHub Releases API (Android 5+ supports modern TLS ciphers directly)
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        String json = fetchTextWithStatus(
+                                GITHUB_API_LATEST, "application/vnd.github+json", httpStatus, lastErr);
+                        if (json != null) {
+                            try {
+                                JSONObject obj = new JSONObject(json);
+                                if (obj.has("tag_name")) {
+                                    String tag = obj.optString("tag_name", "").trim();
+                                    String body = obj.optString("body", "").trim();
+                                    JSONArray assets = obj.optJSONArray("assets");
+                                    String apkUrl = null;
+                                    if (assets != null) {
+                                        for (int i = 0; i < assets.length(); i++) {
+                                            JSONObject asset = assets.optJSONObject(i);
+                                            if (asset == null) continue;
+                                            String name = asset.optString("name", "");
+                                            if (name.toLowerCase(Locale.US).endsWith(".apk")) {
+                                                apkUrl = asset.optString("browser_download_url", "").trim();
+                                                if (apkUrl.length() > 0) break;
+                                            }
+                                        }
                                     }
-                                    break;
+                                    if (tag.length() > 0 && apkUrl != null && isAllowedApkUrl(apkUrl)) {
+                                        reachedServer = true;
+                                        foundTag = tag;
+                                        foundBody = body;
+                                        candidateUrls.add(apkUrl);
+                                    }
                                 }
-                            } else if (obj.has("tag_name")) {
-                                // GitHub Releases API format
-                                String tag = obj.optString("tag_name", "").trim();
-                                String body = obj.optString("body", "").trim();
-                                JSONArray assets = obj.optJSONArray("assets");
-                                String apkUrl = null;
-                                if (assets != null) {
-                                    for (int i = 0; i < assets.length(); i++) {
-                                        JSONObject asset = assets.optJSONObject(i);
-                                        if (asset == null) continue;
-                                        String name = asset.optString("name", "");
-                                        if (name.toLowerCase(Locale.US).endsWith(".apk")) {
-                                            apkUrl = asset.optString("browser_download_url", "").trim();
-                                            if (apkUrl.length() > 0) break;
+                            } catch (Exception parseEx) {
+                                lastErr[0] = parseEx.getClass().getSimpleName();
+                            }
+                        }
+                    }
+
+                    // Path 2: jsDelivr package version index (5-min TTL, plain HTTP for KitKat)
+                    if (foundTag == null) {
+                        String indexJson = null;
+                        if (Build.VERSION.SDK_INT < 21) {
+                            indexJson = fetchTextWithStatus(JSD_INDEX_HTTP, null, httpStatus, lastErr);
+                        } else {
+                            indexJson = fetchTextWithStatus(JSD_INDEX_HTTPS, null, httpStatus, lastErr);
+                            if (indexJson == null) {
+                                indexJson = fetchTextWithStatus(JSD_INDEX_HTTP, null, httpStatus, lastErr);
+                            }
+                        }
+                        if (indexJson != null) {
+                            try {
+                                JSONObject obj = new JSONObject(indexJson);
+                                JSONArray versions = obj.optJSONArray("versions");
+                                if (versions != null) {
+                                    reachedServer = true;
+                                    String bestVer = null;
+                                    for (int i = 0; i < versions.length(); i++) {
+                                        JSONObject vObj = versions.optJSONObject(i);
+                                        if (vObj == null) continue;
+                                        String ver = vObj.optString("version", "").trim();
+                                        if (ver.length() == 0 || ver.endsWith("-ch")) continue;
+                                        if (bestVer == null || isNewerVersion(ver, bestVer)) {
+                                            bestVer = ver;
+                                        }
+                                    }
+                                    if (bestVer != null && isNewerVersion(bestVer, localVersion)) {
+                                        String tagRef = bestVer.startsWith("v") ? bestVer : ("v" + bestVer);
+                                        String[] otaTagUrls = {
+                                                JSD_GCORE_PREFIX + "ota-" + tagRef + "/latest.json",
+                                                JSD_CDN_PREFIX + "ota-" + tagRef + "/latest.json"
+                                        };
+                                        for (String jsonUrl : otaTagUrls) {
+                                            String json = fetchTextWithStatus(jsonUrl, null, httpStatus, lastErr);
+                                            if (json == null) continue;
+                                            List<String> parsedUrls = new ArrayList<>();
+                                            String[] tagOut = new String[]{null};
+                                            String[] notesOut = new String[]{""};
+                                            if (parseOtaJson(json, parsedUrls, tagOut, notesOut)) {
+                                                addUnique(parsedUrls, JSD_GCORE_PREFIX + "ota-" + tagRef + "/ru-tv-channels.apk");
+                                                addUnique(parsedUrls, JSD_CDN_PREFIX + "ota-" + tagRef + "/ru-tv-channels.apk");
+                                                addUnique(parsedUrls, OTA_APK_GCORE);
+                                                addUnique(parsedUrls, OTA_APK_CDN);
+                                                foundTag = tagOut[0];
+                                                foundBody = notesOut[0];
+                                                candidateUrls = parsedUrls;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                                if (tag.length() > 0 && apkUrl != null && apkUrl.length() > 0) {
-                                    foundTag = tag;
-                                    foundBody = body;
-                                    candidateUrls.add(apkUrl);
-                                    break;
-                                }
+                            } catch (Exception parseEx) {
+                                lastErr[0] = parseEx.getClass().getSimpleName();
                             }
-                        } catch (Exception parseEx) {
-                            lastErr[0] = parseEx.getClass().getSimpleName();
                         }
                     }
 
-                    if (foundTag == null || candidateUrls.isEmpty()) {
-                        if (manual) {
-                            String msg = (lastErr[0] != null && lastErr[0].length() > 0)
-                                    ? "Не удалось проверить обновления (" + lastErr[0] + ")"
-                                    : "Не удалось проверить обновления";
-                            postToast(mainHandler, appCtx, msg);
+                    // Path 3: 0-second instant monotonic versionCode tag probe (ota-<versionCode>)
+                    if (foundTag == null && localVersionCode > 0) {
+                        for (int code = localVersionCode + 1; code <= localVersionCode + MAX_VERSION_CODE_PROBE; code++) {
+                            String probeUrl = JSD_GCORE_PREFIX + "ota-" + code + "/latest.json";
+                            String json = fetchTextWithStatus(probeUrl, null, httpStatus, lastErr);
+                            if (httpStatus[0] == HttpURLConnection.HTTP_NOT_FOUND) {
+                                if (code == localVersionCode + 1) {
+                                    reachedServer = true;
+                                }
+                                break;
+                            }
+                            if (json == null) {
+                                break;
+                            }
+                            List<String> parsedUrls = new ArrayList<>();
+                            String[] tagOut = new String[]{null};
+                            String[] notesOut = new String[]{""};
+                            if (parseOtaJson(json, parsedUrls, tagOut, notesOut)) {
+                                reachedServer = true;
+                                addUnique(parsedUrls, JSD_GCORE_PREFIX + "ota-" + code + "/ru-tv-channels.apk");
+                                addUnique(parsedUrls, JSD_CDN_PREFIX + "ota-" + code + "/ru-tv-channels.apk");
+                                addUnique(parsedUrls, OTA_APK_GCORE);
+                                addUnique(parsedUrls, OTA_APK_CDN);
+                                foundTag = tagOut[0];
+                                foundBody = notesOut[0];
+                                candidateUrls = parsedUrls;
+                            } else {
+                                break;
+                            }
                         }
-                        return;
                     }
 
-                    if (!isNewerVersion(foundTag, localVersion)) {
+                    // Path 4: Legacy @ota branch fallback if nothing above could reach the server
+                    if (!reachedServer && foundTag == null) {
+                        String[] fallbackJsons = {OTA_JSON_GCORE, OTA_JSON_CDN};
+                        for (String jsonUrl : fallbackJsons) {
+                            String json = fetchTextWithStatus(jsonUrl, null, httpStatus, lastErr);
+                            if (json == null) continue;
+                            List<String> parsedUrls = new ArrayList<>();
+                            String[] tagOut = new String[]{null};
+                            String[] notesOut = new String[]{""};
+                            if (parseOtaJson(json, parsedUrls, tagOut, notesOut)) {
+                                reachedServer = true;
+                                addUnique(parsedUrls, OTA_APK_GCORE);
+                                addUnique(parsedUrls, OTA_APK_CDN);
+                                foundTag = tagOut[0];
+                                foundBody = notesOut[0];
+                                candidateUrls = parsedUrls;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (foundTag != null && !candidateUrls.isEmpty() && isNewerVersion(foundTag, localVersion)) {
+                        final String tagName = foundTag;
+                        final String[] apkUrls = candidateUrls.toArray(new String[0]);
+                        String summary = foundBody.length() > 0
+                                ? foundBody : "Скачать и установить новую версию с GitHub?";
+                        if (summary.length() > 280) {
+                            summary = summary.substring(0, 277).trim() + "…";
+                        }
+                        final String message = summary;
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                new AlertDialog.Builder(activity)
+                                        .setTitle("Доступно обновление " + tagName)
+                                        .setMessage(message)
+                                        .setPositiveButton("Обновить", new DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(DialogInterface dialog, int which) {
+                                                downloadAndInstall(activity, apkUrls, tagName);
+                                            }
+                                        })
+                                        .setNegativeButton("Позже", null)
+                                        .show();
+                            }
+                        });
+                    } else if (reachedServer) {
                         if (manual) {
                             postToast(mainHandler, appCtx,
                                     "Установлена последняя версия (" + localVersion + ")");
                         }
-                        return;
+                    } else if (manual) {
+                        String msg = (lastErr[0] != null && lastErr[0].length() > 0)
+                                ? "Не удалось проверить обновления (" + lastErr[0] + ")"
+                                : "Не удалось проверить обновления";
+                        postToast(mainHandler, appCtx, msg);
                     }
-
-                    final String tagName = foundTag;
-                    final String[] apkUrls = candidateUrls.toArray(new String[0]);
-                    String summary = foundBody.length() > 0
-                            ? foundBody : "Скачать и установить новую версию с GitHub?";
-                    if (summary.length() > 280) {
-                        summary = summary.substring(0, 277).trim() + "…";
-                    }
-                    final String message = summary;
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (activity.isFinishing() || activity.isDestroyed()) return;
-                            new AlertDialog.Builder(activity)
-                                    .setTitle("Доступно обновление " + tagName)
-                                    .setMessage(message)
-                                    .setPositiveButton("Обновить", new DialogInterface.OnClickListener() {
-                                        @Override
-                                        public void onClick(DialogInterface dialog, int which) {
-                                            downloadAndInstall(activity, apkUrls, tagName);
-                                        }
-                                    })
-                                    .setNegativeButton("Позже", null)
-                                    .show();
-                        }
-                    });
                 } catch (Exception e) {
                     if (manual) {
                         postToast(mainHandler, appCtx,
@@ -185,6 +284,48 @@ public final class AppUpdater {
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY);
         t.start();
+    }
+
+    private static boolean parseOtaJson(String json, List<String> candidateUrls,
+                                        String[] outTag, String[] outNotes) {
+        try {
+            JSONObject obj = new JSONObject(json);
+            String tag = obj.optString("tag", "").trim();
+            if (tag.length() == 0) return false;
+            String notes = obj.optString("notes", "").trim();
+            String singleUrl = obj.optString("url", "").trim();
+            if (singleUrl.length() > 0 && isAllowedApkUrl(singleUrl)) {
+                addUnique(candidateUrls, singleUrl);
+            }
+            JSONArray urls = obj.optJSONArray("urls");
+            if (urls != null) {
+                for (int i = 0; i < urls.length(); i++) {
+                    String u = urls.optString(i, "").trim();
+                    if (u.length() > 0 && isAllowedApkUrl(u)) {
+                        addUnique(candidateUrls, u);
+                    }
+                }
+            }
+            outTag[0] = tag;
+            outNotes[0] = notes;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isAllowedApkUrl(String u) {
+        if (u == null) return false;
+        return u.startsWith(JSD_GCORE_PREFIX)
+                || u.startsWith(JSD_CDN_PREFIX)
+                || u.startsWith("https://github.com/MaximMashnev/ru-tv-channels/")
+                || u.startsWith("https://objects.githubusercontent.com/");
+    }
+
+    private static void addUnique(List<String> list, String value) {
+        if (value != null && value.length() > 0 && !list.contains(value)) {
+            list.add(value);
+        }
     }
 
     /** Downloads the release APK trying each candidate URL in order and launches PackageInstaller. */
@@ -248,7 +389,7 @@ public final class AppUpdater {
         InputStream in = null;
         FileOutputStream out = null;
         try {
-            c = openWithRedirects(apkUrl, null, 15_000, 60_000, null);
+            c = openWithRedirects(apkUrl, null, 15_000, 60_000, null, null);
             if (c == null) return false;
             in = new BufferedInputStream(c.getInputStream(), 16384);
             out = new FileOutputStream(tmp);
@@ -337,11 +478,13 @@ public final class AppUpdater {
         }
     }
 
-    private static String fetchText(String url, String accept, String[] lastErr) {
+    private static String fetchTextWithStatus(String url, String accept,
+                                              int[] outStatus, String[] lastErr) {
+        if (outStatus != null) outStatus[0] = 0;
         HttpURLConnection c = null;
         InputStream in = null;
         try {
-            c = openWithRedirects(url, accept, 12_000, 15_000, lastErr);
+            c = openWithRedirects(url, accept, 12_000, 15_000, outStatus, lastErr);
             if (c == null) return null;
             in = c.getInputStream();
             ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
@@ -370,6 +513,7 @@ public final class AppUpdater {
 
     private static HttpURLConnection openWithRedirects(String url, String accept,
                                                        int connectMs, int readMs,
+                                                       int[] outStatus,
                                                        String[] lastErr) throws Exception {
         String currentUrl = url;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -382,6 +526,8 @@ public final class AppUpdater {
 
             HttpURLConnection c = (HttpURLConnection) parsed.openConnection();
             c.setRequestMethod("GET");
+            c.setUseCaches(false);
+            c.setRequestProperty("Cache-Control", "no-cache");
             c.setRequestProperty("User-Agent", BROWSER_UA);
             if (accept != null) c.setRequestProperty("Accept", accept);
             c.setConnectTimeout(connectMs);
@@ -389,6 +535,7 @@ public final class AppUpdater {
             c.setInstanceFollowRedirects(false);
 
             int code = c.getResponseCode();
+            if (outStatus != null) outStatus[0] = code;
             if (code == HttpURLConnection.HTTP_MOVED_PERM
                     || code == HttpURLConnection.HTTP_MOVED_TEMP
                     || code == HttpURLConnection.HTTP_SEE_OTHER
@@ -417,6 +564,16 @@ public final class AppUpdater {
             return pi.versionName != null ? pi.versionName : "0.0.0";
         } catch (Exception e) {
             return "0.0.0";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int readLocalVersionCode(Context appCtx) {
+        try {
+            PackageInfo pi = appCtx.getPackageManager().getPackageInfo(appCtx.getPackageName(), 0);
+            return pi.versionCode;
+        } catch (Exception e) {
+            return 0;
         }
     }
 

@@ -85,16 +85,29 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -e
+          VERSION_CODE="$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | grep -oE '[0-9]+' | head -n 1)"
+          if [ -z "$VERSION_CODE" ]; then
+            echo "ERROR: could not read versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          OTA_TAG="ota-$TAG"
+          OTA_CODE_TAG="ota-$VERSION_CODE"
           TMPDIR=$(mktemp -d)
           cp ru-tv-channels.apk "$TMPDIR/ru-tv-channels.apk"
-          printf '{"tag":"%s","url":"https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk","notes":"Обновление %s"}\n' "$TAG" "$TAG" > "$TMPDIR/latest.json"
+          printf '{"tag":"%s","versionCode":%s,"url":"https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@%s/ru-tv-channels.apk","urls":["https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@%s/ru-tv-channels.apk","https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@%s/ru-tv-channels.apk","https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@%s/ru-tv-channels.apk"],"notes":"Обновление %s"}\n' \
+            "$TAG" "$VERSION_CODE" "$OTA_TAG" "$OTA_TAG" "$OTA_TAG" "$OTA_CODE_TAG" "$TAG" > "$TMPDIR/latest.json"
           cd "$TMPDIR"
           git init -b ota
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add latest.json ru-tv-channels.apk
-          git commit -m "ota: $TAG"
+          git commit -m "ota: $TAG (code $VERSION_CODE)"
+          git tag -f "$OTA_TAG"
+          git tag -f "$OTA_CODE_TAG"
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git push --force origin ota
+          git push --force origin "refs/tags/$OTA_TAG"
+          git push --force origin "refs/tags/$OTA_CODE_TAG"
           curl -fsS "https://purge.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/latest.json" || true
           curl -fsS "https://purge.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk" || true
+          curl -fsS "https://purge.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@${OTA_CODE_TAG}/latest.json" || true

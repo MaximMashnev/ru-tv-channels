@@ -2,8 +2,12 @@ package com.faizi.tvchannels;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
@@ -21,22 +25,37 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Periodically downloads the latest verified channels.m3u from GitHub raw content
- * so channel list updates and new category tabs arrive without rebuilding the APK.
+ * Periodically downloads the latest verified channels.m3u via raw GitHub (Android 5+)
+ * or immutable jsDelivr playlist tags 0.0.<N>-ch (Android 4.4 KitKat & fallback)
+ * so channel updates and new category tabs arrive without rebuilding the APK.
  */
 public final class ChannelsUpdater {
 
-    private static final String[] REMOTE_URLS = {
-            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@main/app/src/main/assets/channels.m3u",
-            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@main/app/src/main/assets/channels.m3u",
-            "https://raw.githubusercontent.com/MaximMashnev/ru-tv-channels/main/app/src/main/assets/channels.m3u"
+    private static final int BUNDLED_CHANNELS_REV = 1;
+    private static final String PREF_REV = "channels_rev";
+    private static final String RAW_GITHUB_URL =
+            "https://raw.githubusercontent.com/MaximMashnev/ru-tv-channels/main/app/src/main/assets/channels.m3u";
+    private static final String JSD_INDEX_HTTP =
+            "http://data.jsdelivr.com/v1/packages/gh/MaximMashnev/ru-tv-channels";
+    private static final String JSD_INDEX_HTTPS =
+            "https://data.jsdelivr.com/v1/packages/gh/MaximMashnev/ru-tv-channels";
+    private static final String JSD_GCORE_PREFIX =
+            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@";
+    private static final String JSD_CDN_PREFIX =
+            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@";
+    private static final String CHANNELS_PATH = "/app/src/main/assets/channels.m3u";
+    private static final String[] MAIN_FALLBACK_URLS = {
+            JSD_GCORE_PREFIX + "main" + CHANNELS_PATH,
+            JSD_CDN_PREFIX + "main" + CHANNELS_PATH
     };
+
     private static final String CACHE_FILE = "channels_remote.m3u";
     private static final String PREF_TS = "channels_ts";
-    private static final long REFRESH_INTERVAL_MS = 12L * 3600_000L;
+    private static final long REFRESH_INTERVAL_MS = 1L * 3600_000L;
     private static final int MAX_BYTES = 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
     private static final int MIN_VALID_CHANNELS = 5;
+    private static final int MAX_MANUAL_PROBE = 5;
     private static final String BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
@@ -50,8 +69,8 @@ public final class ChannelsUpdater {
         return (f.exists() && f.canRead() && f.length() > 0L) ? f : null;
     }
 
-    /** Downloads channels.m3u from GitHub in the background; invokes onChanged only on real change. */
-    public static void refreshAsync(Context ctx, boolean force, final Runnable onChanged) {
+    /** Downloads channels.m3u in the background; invokes onChanged only on real change. */
+    public static void refreshAsync(Context ctx, final boolean force, final Runnable onChanged) {
         if (ctx == null) return;
         final Context appCtx = ctx.getApplicationContext();
         final SharedPreferences prefs = appCtx.getSharedPreferences("prefs", Context.MODE_PRIVATE);
@@ -69,23 +88,88 @@ public final class ChannelsUpdater {
             public void run() {
                 try {
                     TlsSetup.install(appCtx);
+                    int localRev = Math.max(BUNDLED_CHANNELS_REV, prefs.getInt(PREF_REV, 0));
+                    int downloadedRev = localRev;
+                    int maxChRev = 0;
+                    boolean indexReached = false;
                     byte[] remoteBytes = null;
-                    for (String url : REMOTE_URLS) {
-                        byte[] candidate = downloadBytes(url, MAX_BYTES);
-                        if (candidate == null || candidate.length == 0) continue;
-                        String text = new String(candidate, "UTF-8");
-                        if (!text.contains("#EXTM3U")) continue;
-                        List<Channel> parsed = M3uParser.parse(new BufferedReader(
-                                new InputStreamReader(new ByteArrayInputStream(candidate), "UTF-8")));
-                        if (parsed.size() >= MIN_VALID_CHANNELS) {
-                            remoteBytes = candidate;
-                            break;
+
+                    // Path 1: raw GitHub (Android 5+ supports modern TLS ciphers directly)
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        remoteBytes = downloadValidPlaylist(RAW_GITHUB_URL);
+                    }
+
+                    // Path 2: jsDelivr package index -> immutable 0.0.<N>-ch playlist tag
+                    if (remoteBytes == null) {
+                        byte[] indexBytes = null;
+                        if (Build.VERSION.SDK_INT < 21) {
+                            indexBytes = downloadBytes(JSD_INDEX_HTTP, MAX_BYTES);
+                        } else {
+                            indexBytes = downloadBytes(JSD_INDEX_HTTPS, MAX_BYTES);
+                            if (indexBytes == null) {
+                                indexBytes = downloadBytes(JSD_INDEX_HTTP, MAX_BYTES);
+                            }
+                        }
+                        if (indexBytes != null && indexBytes.length > 0) {
+                            try {
+                                JSONObject obj = new JSONObject(new String(indexBytes, "UTF-8"));
+                                JSONArray versions = obj.optJSONArray("versions");
+                                if (versions != null) {
+                                    indexReached = true;
+                                    for (int i = 0; i < versions.length(); i++) {
+                                        JSONObject vObj = versions.optJSONObject(i);
+                                        if (vObj == null) continue;
+                                        int rev = parseChannelTagRev(vObj.optString("version", ""));
+                                        if (rev > maxChRev) maxChRev = rev;
+                                    }
+                                    if (maxChRev > localRev) {
+                                        String tag = "0.0." + maxChRev + "-ch";
+                                        remoteBytes = downloadValidPlaylist(JSD_GCORE_PREFIX + tag + CHANNELS_PATH);
+                                        if (remoteBytes == null) {
+                                            remoteBytes = downloadValidPlaylist(JSD_CDN_PREFIX + tag + CHANNELS_PATH);
+                                        }
+                                        if (remoteBytes != null) {
+                                            downloadedRev = maxChRev;
+                                        }
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            }
                         }
                     }
-                    if (remoteBytes == null) return;
+
+                    // Path 3: 0-second instant probe on manual refresh (yellow button)
+                    if (force && remoteBytes == null) {
+                        int startRev = Math.max(localRev, maxChRev) + 1;
+                        for (int probeRev = startRev; probeRev < startRev + MAX_MANUAL_PROBE; probeRev++) {
+                            String tag = "0.0." + probeRev + "-ch";
+                            byte[] candidate = downloadValidPlaylist(JSD_GCORE_PREFIX + tag + CHANNELS_PATH);
+                            if (candidate == null) break;
+                            remoteBytes = candidate;
+                            downloadedRev = probeRev;
+                        }
+                    }
+
+                    // Path 4: @main fallback only if no local cache file exists yet
+                    if (remoteBytes == null && !cacheFile.exists()) {
+                        for (String url : MAIN_FALLBACK_URLS) {
+                            remoteBytes = downloadValidPlaylist(url);
+                            if (remoteBytes != null) break;
+                        }
+                    }
+
+                    if (remoteBytes == null) {
+                        if (indexReached) {
+                            prefs.edit().putLong(PREF_TS, System.currentTimeMillis()).apply();
+                        }
+                        return;
+                    }
 
                     byte[] currentBytes = readCurrentBaseline(appCtx, cacheFile);
-                    prefs.edit().putLong(PREF_TS, System.currentTimeMillis()).apply();
+                    prefs.edit()
+                            .putLong(PREF_TS, System.currentTimeMillis())
+                            .putInt(PREF_REV, Math.max(localRev, downloadedRev))
+                            .apply();
                     if (currentBytes != null && Arrays.equals(remoteBytes, currentBytes)) {
                         return; // Unchanged — no disk write or UI reload needed.
                     }
@@ -102,6 +186,35 @@ public final class ChannelsUpdater {
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY);
         t.start();
+    }
+
+    private static int parseChannelTagRev(String raw) {
+        if (raw == null) return 0;
+        String s = raw.trim();
+        if (!s.startsWith("0.0.") || !s.endsWith("-ch")) return 0;
+        String num = s.substring(4, s.length() - 3);
+        if (num.length() == 0) return 0;
+        int val = 0;
+        for (int i = 0; i < num.length(); i++) {
+            int d = num.charAt(i) - '0';
+            if (d < 0 || d > 9) return 0;
+            val = val * 10 + d;
+        }
+        return val;
+    }
+
+    private static byte[] downloadValidPlaylist(String url) {
+        byte[] candidate = downloadBytes(url, MAX_BYTES);
+        if (candidate == null || candidate.length == 0) return null;
+        try {
+            String text = new String(candidate, "UTF-8");
+            if (!text.contains("#EXTM3U")) return null;
+            List<Channel> parsed = M3uParser.parse(new BufferedReader(
+                    new InputStreamReader(new ByteArrayInputStream(candidate), "UTF-8")));
+            return parsed.size() >= MIN_VALID_CHANNELS ? candidate : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static byte[] readCurrentBaseline(Context appCtx, File cacheFile) {
@@ -155,6 +268,8 @@ public final class ChannelsUpdater {
 
                 c = (HttpURLConnection) parsed.openConnection();
                 c.setRequestMethod("GET");
+                c.setUseCaches(false);
+                c.setRequestProperty("Cache-Control", "no-cache");
                 c.setRequestProperty("User-Agent", BROWSER_UA);
                 c.setConnectTimeout(12_000);
                 c.setReadTimeout(20_000);
