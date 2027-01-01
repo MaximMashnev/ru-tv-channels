@@ -119,7 +119,7 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 
 ### Автоматическая сборка в GitHub Actions
 
-Готовый шаблон workflow лежит в [`docs/release-workflow.yml`](docs/release-workflow.yml). Чтобы включить автосборку релизов по тегам `v*`, создайте в веб-интерфейсе GitHub файл `.github/workflows/release.yml` с содержимым `docs/release-workflow.yml` и убедитесь, что в *Settings → Secrets and variables → Actions* заданы секреты `KEYSTORE_BASE64`, `KEYSTORE_PASS`, `KEY_ALIAS` и `KEY_PASS`.
+Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) уже активен: при отправке любого тега вида `v*` (например, `v1.7.1-ru`) — или при ручном запуске во вкладке **Actions** — GitHub Actions автоматически собирает APK, подписывает его релизным ключом `RuTV`, проверяет подписи **v1 + v2** через `apksigner`, загружает артефакт и публикует GitHub Release. Для работы используются секреты репозитория `KEYSTORE_BASE64`, `KEYSTORE_PASS`, `KEY_ALIAS` и `KEY_PASS`.
 
 ---
 
