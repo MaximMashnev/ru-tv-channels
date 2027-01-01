@@ -26,8 +26,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class ChannelsUpdater {
 
-    private static final String REMOTE_URL =
-            "https://raw.githubusercontent.com/MaximMashnev/ru-tv-channels/main/app/src/main/assets/channels.m3u";
+    private static final String[] REMOTE_URLS = {
+            "https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@main/app/src/main/assets/channels.m3u",
+            "https://cdn.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@main/app/src/main/assets/channels.m3u",
+            "https://raw.githubusercontent.com/MaximMashnev/ru-tv-channels/main/app/src/main/assets/channels.m3u"
+    };
     private static final String CACHE_FILE = "channels_remote.m3u";
     private static final String PREF_TS = "channels_ts";
     private static final long REFRESH_INTERVAL_MS = 12L * 3600_000L;
@@ -66,15 +69,20 @@ public final class ChannelsUpdater {
             public void run() {
                 try {
                     TlsSetup.install(appCtx);
-                    byte[] remoteBytes = downloadBytes(REMOTE_URL, MAX_BYTES);
-                    if (remoteBytes == null || remoteBytes.length == 0) return;
-
-                    String text = new String(remoteBytes, "UTF-8");
-                    if (!text.contains("#EXTM3U")) return;
-
-                    List<Channel> parsed = M3uParser.parse(new BufferedReader(
-                            new InputStreamReader(new ByteArrayInputStream(remoteBytes), "UTF-8")));
-                    if (parsed.size() < MIN_VALID_CHANNELS) return;
+                    byte[] remoteBytes = null;
+                    for (String url : REMOTE_URLS) {
+                        byte[] candidate = downloadBytes(url, MAX_BYTES);
+                        if (candidate == null || candidate.length == 0) continue;
+                        String text = new String(candidate, "UTF-8");
+                        if (!text.contains("#EXTM3U")) continue;
+                        List<Channel> parsed = M3uParser.parse(new BufferedReader(
+                                new InputStreamReader(new ByteArrayInputStream(candidate), "UTF-8")));
+                        if (parsed.size() >= MIN_VALID_CHANNELS) {
+                            remoteBytes = candidate;
+                            break;
+                        }
+                    }
+                    if (remoteBytes == null) return;
 
                     byte[] currentBytes = readCurrentBaseline(appCtx, cacheFile);
                     prefs.edit().putLong(PREF_TS, System.currentTimeMillis()).apply();

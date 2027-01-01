@@ -9,7 +9,10 @@ import java.net.Socket;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -70,8 +73,20 @@ class Tls12SocketFactory extends SSLSocketFactory {
 
     private Socket enable(Socket s) {
         if (s instanceof SSLSocket) {
+            SSLSocket ss = (SSLSocket) s;
             try {
-                ((SSLSocket) s).setEnabledProtocols(PROTOCOLS);
+                ss.setEnabledProtocols(PROTOCOLS);
+            } catch (Exception ignored) {
+            }
+            try {
+                Set<String> enabled = new LinkedHashSet<>(Arrays.asList(ss.getEnabledCipherSuites()));
+                for (String cs : ss.getSupportedCipherSuites()) {
+                    if (cs.contains("NULL") || cs.contains("anon")) continue;
+                    if (cs.contains("GCM") || cs.contains("ECDHE") || cs.contains("AES")) {
+                        enabled.add(cs);
+                    }
+                }
+                ss.setEnabledCipherSuites(enabled.toArray(new String[0]));
             } catch (Exception ignored) {
             }
         }

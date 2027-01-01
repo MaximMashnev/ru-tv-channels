@@ -78,3 +78,23 @@ jobs:
         with:
           files: ru-tv-channels.apk
           generate_release_notes: true
+
+      - name: Update ota branch for KitKat jsDelivr mirror
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          TMPDIR=$(mktemp -d)
+          cp ru-tv-channels.apk "$TMPDIR/ru-tv-channels.apk"
+          printf '{"tag":"%s","url":"https://gcore.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk","notes":"Обновление %s"}\n' "$TAG" "$TAG" > "$TMPDIR/latest.json"
+          cd "$TMPDIR"
+          git init -b ota
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json ru-tv-channels.apk
+          git commit -m "ota: $TAG"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin ota
+          curl -fsS "https://purge.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/latest.json" || true
+          curl -fsS "https://purge.jsdelivr.net/gh/MaximMashnev/ru-tv-channels@ota/ru-tv-channels.apk" || true
