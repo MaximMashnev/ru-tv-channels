@@ -33,8 +33,8 @@ android {
         applicationId = "com.rustv.tvchannels"
         minSdk = 19
         targetSdk = 28
-        versionCode = 13
-        versionName = "1.7.0-ru"
+        versionCode = 14
+        versionName = "1.7.1-ru"
     }
 
     signingConfigs {

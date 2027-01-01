@@ -53,7 +53,8 @@ public class PlayerActivity extends Activity {
                     + "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 
     private static final int MAX_INITIAL_RETRIES = 2;   // 3 attempts total before first READY
-    private static final int MAX_RECOVERY_RETRIES = 3;  // 4 attempts total if stream already played
+    private static final int MAX_RECOVERY_RETRIES = 5;  // 6 attempts total if stream already played
+    private static final long[] RECOVERY_BACKOFF_MS = {500L, 1000L, 2000L, 3000L, 4000L};
     private static final long RENDER_WATCHDOG_MS = 15_000L;
     private static final long SWITCH_DEBOUNCE_MS = 250L;
     private static final long INFO_OVERLAY_MS = 4_500L;
@@ -88,6 +89,7 @@ public class PlayerActivity extends Activity {
     private boolean wasStopped;         // returned from TV standby / background
     private Tracks lastTracks;
     private int retries;
+    private int behindLiveCount;
 
     private final Runnable epgListener = new Runnable() {
         @Override
@@ -127,6 +129,13 @@ public class PlayerActivity extends Activity {
         }
     };
 
+    private final Runnable reconnectTask = new Runnable() {
+        @Override
+        public void run() {
+            reconnectFresh();
+        }
+    };
+
     private final Runnable renderWatchdog = new Runnable() {
         @Override
         public void run() {
@@ -140,9 +149,7 @@ public class PlayerActivity extends Activity {
                 if (trackSelector != null) Quality.apply(trackSelector, 0);
                 status.setVisibility(View.VISIBLE);
                 status.setText("Загрузка...");
-                player.seekToDefaultPosition();
-                player.prepare();
-                player.setPlayWhenReady(true);
+                reconnectFresh();
                 scheduleRenderWatchdog();
                 return;
             }
@@ -151,9 +158,7 @@ public class PlayerActivity extends Activity {
                 retries++;
                 status.setVisibility(View.VISIBLE);
                 status.setText("Загрузка… (попытка " + (retries + 1) + "/" + (maxRetries + 1) + ")");
-                player.seekToDefaultPosition();
-                player.prepare();
-                player.setPlayWhenReady(true);
+                reconnectFresh();
                 scheduleRenderWatchdog();
             } else {
                 giveUp("Канал временно недоступен", false);
@@ -269,13 +274,15 @@ public class PlayerActivity extends Activity {
         trackSelector = new DefaultTrackSelector(this);
         Quality.apply(trackSelector, Quality.get(this));
 
-        // Faster live-TV startup and lower RAM usage on KitKat devices.
+        // Memory-safe KitKat load control: hard 12 MB cap prevents Dalvik OOM in HD.
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                        15_000,  // min buffer
-                        30_000,  // max buffer
+                        10_000,  // min buffer
+                        20_000,  // max buffer
                         1_500,   // buffer before playback starts
-                        3_000)   // buffer required after a rebuffer
+                        2_500)   // buffer required after a rebuffer
+                .setTargetBufferBytes(12 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false)
                 .build();
 
         AudioAttributes audioAttributes = new AudioAttributes.Builder()
@@ -300,6 +307,7 @@ public class PlayerActivity extends Activity {
                     everReady = true;
                     firstFrameRendered = true;
                     retries = 0;                               // recovered cleanly
+                    behindLiveCount = 0;
                     cancelRenderWatchdog();
                     status.setVisibility(View.GONE);
                     if (url != null) statusStore.setOk(url);   // confirmed playable
@@ -309,6 +317,13 @@ public class PlayerActivity extends Activity {
                     status.setText("Загрузка...");
                     if (!firstFrameRendered) {
                         scheduleRenderWatchdog();
+                    }
+                } else if (state == Player.STATE_ENDED) {
+                    if (!done && player != null) {
+                        status.setVisibility(View.VISIBLE);
+                        status.setText("Загрузка...");
+                        handler.removeCallbacks(reconnectTask);
+                        handler.postDelayed(reconnectTask, 300L);
                     }
                 }
             }
@@ -414,6 +429,7 @@ public class PlayerActivity extends Activity {
         lowFallbackTried = false;
         lastTracks = null;
         retries = 0;
+        behindLiveCount = 0;
         saveLastChannel();
 
         status.setVisibility(View.VISIBLE);
@@ -487,6 +503,14 @@ public class PlayerActivity extends Activity {
         handler.postDelayed(hideInfoBar, INFO_OVERLAY_MS);
     }
 
+    private void reconnectFresh() {
+        if (done || player == null || url == null) return;
+        player.stop();
+        player.setMediaSource(createMediaSource(url));
+        player.prepare();
+        player.setPlayWhenReady(true);
+    }
+
     private void scheduleRenderWatchdog() {
         handler.removeCallbacks(renderWatchdog);
         handler.postDelayed(renderWatchdog, RENDER_WATCHDOG_MS);
@@ -527,6 +551,15 @@ public class PlayerActivity extends Activity {
         int code = error.errorCode;
         Log.e("RuTV", "player error " + error.getErrorCodeName() + " (" + code + ")", error);
 
+        if (code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && behindLiveCount < 5) {
+            behindLiveCount++;
+            status.setVisibility(View.VISIBLE);
+            status.setText("Загрузка...");
+            handler.removeCallbacks(reconnectTask);
+            handler.postDelayed(reconnectTask, 300L);
+            return;
+        }
+
         Throwable cause = error.getCause();
         boolean isHttp5xx = code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
                 && cause instanceof HttpDataSource.InvalidResponseCodeException
@@ -549,20 +582,17 @@ public class PlayerActivity extends Activity {
             return;
         }
 
-        // Otherwise it's transient / bandwidth -> try to recover.
+        // Otherwise it's transient / bandwidth -> rebuild fresh HLS source and retry.
         int maxRetries = everReady ? MAX_RECOVERY_RETRIES : MAX_INITIAL_RETRIES;
         if (retries < maxRetries) {
+            long delayMs = everReady
+                    ? RECOVERY_BACKOFF_MS[Math.min(retries, RECOVERY_BACKOFF_MS.length - 1)]
+                    : 1500L;
             retries++;
             status.setVisibility(View.VISIBLE);
             status.setText("Загрузка… (попытка " + (retries + 1) + "/" + (maxRetries + 1) + ")");
-            handler.postDelayed(new Runnable() {
-                @Override public void run() {
-                    if (done || player == null) return;
-                    player.seekToDefaultPosition();   // jump to live edge
-                    player.prepare();
-                    player.setPlayWhenReady(true);
-                }
-            }, 1500);
+            handler.removeCallbacks(reconnectTask);
+            handler.postDelayed(reconnectTask, delayMs);
             return;
         }
 
@@ -573,6 +603,7 @@ public class PlayerActivity extends Activity {
     private void giveUp(String msg, boolean hide) {
         done = true;
         cancelRenderWatchdog();
+        handler.removeCallbacks(reconnectTask);
         if (hide && url != null) statusStore.setBad(url);
         status.setVisibility(View.VISIBLE);
         status.setText(msg);
@@ -658,12 +689,11 @@ public class PlayerActivity extends Activity {
             wasStopped = false;
             firstFrameRendered = false;
             retries = 0;
+            behindLiveCount = 0;
             status.setVisibility(View.VISIBLE);
             status.setText("Загрузка " + (name != null ? name : "") + "...");
             showInfoBar();
-            player.seekToDefaultPosition();
-            player.prepare();
-            player.setPlayWhenReady(true);
+            reconnectFresh();
         }
     }
 

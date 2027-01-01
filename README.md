@@ -9,7 +9,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Android%204.4%2B%20(minSdk%2019)-orange)
 ![Player](https://img.shields.io/badge/Player-Media3%20ExoPlayer%201.4.1-blue)
 ![APK size](https://img.shields.io/badge/APK-~650%20%D0%9A%D0%91-brightgreen)
-![Version](https://img.shields.io/badge/Version-1.7.0--ru-success)
+![Version](https://img.shields.io/badge/Version-1.7.1--ru-success)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 </div>
