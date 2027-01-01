@@ -47,7 +47,7 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --console=plain
-          cp app/build/outputs/apk/release/app-release.apk ru-tv-channels-android44.apk
+          cp app/build/outputs/apk/release/app-release.apk ru-tv-channels.apk
 
       - name: Verify APK signature (v1 + v2 + CN=RuTV)
         run: |
@@ -57,7 +57,7 @@ jobs:
             echo "ERROR: apksigner not found under $SDK_DIR/build-tools" >&2
             exit 1
           fi
-          "$APKSIGNER" verify --verbose --print-certs ru-tv-channels-android44.apk | tee /tmp/apksigner.out
+          "$APKSIGNER" verify --verbose --print-certs ru-tv-channels.apk | tee /tmp/apksigner.out
           grep -q "Verified using v1 scheme (JAR signing): true" /tmp/apksigner.out
           grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/apksigner.out
           grep -q "CN=RuTV" /tmp/apksigner.out
@@ -69,12 +69,12 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ru-tv-channels-android44-apk
-          path: ru-tv-channels-android44.apk
+          name: ru-tv-channels-apk
+          path: ru-tv-channels.apk
 
       - name: Publish GitHub Release asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ru-tv-channels-android44.apk
+          files: ru-tv-channels.apk
           generate_release_notes: true

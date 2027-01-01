@@ -65,7 +65,7 @@
 ## Установка на Android 4.4 Smart TV
 
 ### С USB-флешки
-1. Скачайте готовый APK из [GitHub Releases](https://github.com/MaximMashnev/ru-tv-channels/releases/latest) (или соберите `ru-tv-channels-android44.apk`) и скопируйте его в корень USB-накопителя (FAT32).
+1. Скачайте готовый APK из [GitHub Releases](https://github.com/MaximMashnev/ru-tv-channels/releases/latest) (или соберите `ru-tv-channels.apk`) и скопируйте его в корень USB-накопителя (FAT32).
 2. В настройках безопасности телевизора разрешите установку из «Неизвестных источников».
 3. Откройте APK через встроенный файловый менеджер и подтвердите установку.
 
@@ -74,7 +74,7 @@
 ### По сети через ADB
 ```powershell
 adb connect <IP_ТЕЛЕВИЗОРА>:5555
-adb -s <IP_ТЕЛЕВИЗОРА>:5555 install -r ru-tv-channels-android44.apk
+adb -s <IP_ТЕЛЕВИЗОРА>:5555 install -r ru-tv-channels.apk
 adb -s <IP_ТЕЛЕВИЗОРА>:5555 shell am start -n com.rustv.tvchannels/com.faizi.tvchannels.MainActivity
 ```
 
