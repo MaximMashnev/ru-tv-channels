@@ -59,6 +59,7 @@ public class MainActivity extends Activity {
     private static final long CLOCK_INTERVAL_MS = 30_000L;
     private static final long DIGIT_COMMIT_MS = 2_000L;
     private static boolean autoLaunchedThisSession;
+    public static volatile boolean appStarted;
 
     private final List<Channel> all = new ArrayList<>();
     private final List<Channel> shown = new ArrayList<>();
@@ -122,6 +123,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        appStarted = true;
         TlsSetup.install(this);
         status = new ChannelStatus(this);
         EpgManager.loadCache(this);
@@ -622,6 +624,7 @@ public class MainActivity extends Activity {
             if (lastUrl.equals(shown.get(i).url)) {
                 selectedPos = i;
                 listView.setSelection(i);
+                listView.requestFocus();
                 updateEpgBar(i);
                 return;
             }

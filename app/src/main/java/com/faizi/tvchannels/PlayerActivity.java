@@ -169,6 +169,7 @@ public class PlayerActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MainActivity.appStarted = true;
         TlsSetup.install(this);
         EpgManager.loadCache(this);
         EpgManager.addListener(epgListener);
